@@ -1,53 +1,32 @@
-# vllm-fort - tenant-exclusive PagedAttention KV cache for Open-IOV vGSP
-CC ?= gcc
-NVCC ?= nvcc
-NVCC_ARCH ?= sm_75
-CFLAGS ?= -O2 -Wall -Wextra -std=gnu11
-BUILD := build
-OPENIOV ?= ../open-iov
+# SPDX-License-Identifier: Apache-2.0
+PYTHON ?= python3
+CONNECTOR ?= offloading_adapter:worker
+export PYTHONPATH := $(CURDIR)/python:$(CURDIR)/tests:$(PYTHONPATH)
 
-.PHONY: all clean test test-unit test-isolation test-speed ptx
+.PHONY: test test-unit test-connector test-tp test-rust test-interop test-isolation test-speed
 
-all: $(BUILD)/vllm_kv_worker $(BUILD)/test_abi_contract
+# No hardware access, driver changes or network downloads in the default suite.
+test: test-unit test-rust test-connector test-tp
 
-$(BUILD):
-	mkdir -p $(BUILD)
+test-unit:
+	$(PYTHON) -m unittest -v test_sdk test_evidence
 
-$(BUILD)/paged_attn.ptx: src/paged_attn_kernel.cu | $(BUILD)
-	$(NVCC) -ptx -arch=$(NVCC_ARCH) -o $@ $<
+test-connector:
+	CUDA_VISIBLE_DEVICES='' VLLM_NO_USAGE_STATS=1 $(PYTHON) -m vllm_fort.conformance $(CONNECTOR)
 
-$(BUILD)/paged_attn_ptx.h: $(BUILD)/paged_attn.ptx scripts/gen_ptx_header.py | $(BUILD)
-	python3 scripts/gen_ptx_header.py $< $@
+test-tp:
+	CUDA_VISIBLE_DEVICES='' GLOO_SOCKET_IFNAME=lo $(PYTHON) -m torch.distributed.run --standalone --nnodes=1 --nproc-per-node=2 tests/tp_agreement.py
 
-$(BUILD)/vllm_kv_worker: src/kv_worker.c src/vllm_fort_core.h include/vllm_fort_vgsp_abi.h $(BUILD)/paged_attn_ptx.h | $(BUILD)
-	$(CC) $(CFLAGS) -Iinclude -Isrc -o $@ src/kv_worker.c -ldl -lm
+test-rust:
+	cargo test --manifest-path rust/Cargo.toml --locked --offline
 
-$(BUILD)/test_abi_contract: tests/test_abi_contract.c src/vllm_fort_core.h include/vllm_fort_vgsp_abi.h | $(BUILD)
-	$(CC) $(CFLAGS) -Iinclude -Isrc -o $@ tests/test_abi_contract.c
+test-interop:
+	@test -x "$(VGSP_TEST)" || { echo 'Set VGSP_TEST to the built test_vgsp_open_kv executable'; exit 1; }
+	VGSP_TEST="$(abspath $(VGSP_TEST))" $(PYTHON) -m unittest -v test_sdk.TestSDK.test_golden
 
-ptx: $(BUILD)/paged_attn_ptx.h
+# Live commands are opt-in. See docs/TESTING.md for inputs and scope.
+test-isolation:
+	$(PYTHON) tests/isolation.py verify --run "$(RUN)" --before $(BEFORE) --after $(AFTER)
 
-test-unit: all
-	@echo "== ABI v1 self contract =="
-	./$(BUILD)/test_abi_contract
-	@echo "== Python control-plane unit tests =="
-	python3 tests/test_unit.py
-	@echo "== Cross-repo ABI parity (vllm-fort vs open-iov vgsp.ko) =="
-	python3 tests/test_abi_parity.py
-	@if [ -x "$(OPENIOV)/userspace/tests/test_vgsp_kv_isolation" ]; then \
-		echo "== vGSP kernel-core isolation unit tests =="; \
-		$(OPENIOV)/userspace/tests/test_vgsp_kv_isolation; \
-	else \
-		echo "-- skipping vGSP kernel-core test (not built at $(OPENIOV))"; \
-	fi
-
-test-isolation: all
-	python3 tests/test_isolation_e2e.py
-
-test-speed: all
-	python3 tests/test_speed_gate.py
-
-test: test-unit test-isolation test-speed
-
-clean:
-	rm -rf $(BUILD)/* artifacts/*
+test-speed:
+	$(PYTHON) tests/soak_real_vllm_ab.py compare "$(NATIVE)" "$(CANDIDATE)" --before $(BEFORE) --after $(AFTER)

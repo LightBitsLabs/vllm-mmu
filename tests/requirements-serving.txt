@@ -1,0 +1,2 @@
+# Reproduce the upstream serving environment. Not a package dependency.
+vllm==0.35.0

@@ -1,0 +1,11 @@
+[package]
+name = "open-kv-cache-vgsp"
+version = "0.1.0-dev.0"
+edition = "2021"
+rust-version = "1.89"
+license = "Apache-2.0"
+authors = ["LightBits Labs"]
+publish = false
+
+[dependencies]
+libc = "0.2"

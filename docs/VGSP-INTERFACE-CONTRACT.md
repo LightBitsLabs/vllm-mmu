@@ -1,196 +1,198 @@
-# vllm-fort ↔ vGSP Interface Contract (ABI v1)
+# Add GPU isolation to a V1 connector
 
-> **Status: experimental research interface (Design A / M6), dual-gated.**
-> This is **vllm-fort's side** of the versioned contract with Open-IOV
-> `vgsp.ko`. The matching host-vEP description lives in
-> `open-iov/docs/03-architecture/17-vllm-fort-interface-contract.md`.
->
-> **Canonical C ABI header:** `include/vllm_fort_vgsp_abi.h`
-> (byte-for-byte parity with `open-iov/kernel/include/vgsp_kv_isolation_abi.h`).
+The integration point is **worker cache registration**, once per GPU rank.
+Keep your existing connector, batching policy, graph capture, allocation and
+transfer implementation. The SDK describes memory vLLM already owns. Only
+the host vGSP provider can authorize or deny a GPU mapping or submission.
 
----
+**Status:** proposed Open KV Cache GPU isolation profile v1. The command
+and connector tests run offline. The VM route has been observed binding a
+live serving cache on a two-node GB10 pair. The host route, two concurrent
+domains, an accepted page-reuse result and performance parity have not been
+demonstrated. A registered connector with no GPU provider is not protected.
+See [how it works](ARCHITECTURE.md) and [tests and evidence](TESTING.md).
 
-## 1. Purpose and Boundary
+**The interface contract is not yet defined.** This page documents the
+current experiment so that connector authors can try it. Interoperation with
+open source hypervisors, in upstream Linux or in release artifacts, is not
+guaranteed yet. The benefits of the different approaches to isolation, their
+effect on isolation per tenant, and their performance against whole-vLLM
+isolation in a VM are not yet fully evaluated.
 
-vllm-fort protects PagedAttention KV cache memory across tenants. Each tenant
-gets one trusted routing decision, one worker process, and one independently
-verified GPU address space (CUDA context + GMMU page-directory root) on every
-rank. Batches never cross protection domains.
+## 1. Adopt the hook
 
-| Principal | Responsibility | Trust |
-|---|---|---|
-| vllm-fort router | Assigns `(tenant_id, worker_id, generation)`, binds workers/ranks, disables cross-tenant prefix cache/IPC/offload, blocks dispatch on missing/ambiguous binding | Trusted guest control plane |
-| vllm-fort worker | Allocates owner-exclusive KV pools via stock CUDA VMM APIs (`cuMemCreate`/`cuMemMap`), publishes mailbox metadata, runs PagedAttention kernels | Cannot read/write another tenant's pages; block tables, streams and VA ranges are not isolation |
-| Guest GPU driver | Stock `nvidia.ko`; unmodified in Design A | Trusted guest kernel |
-| Host vGSP (`vgsp.ko`) | Independently enforces root uniqueness, disjoint physical page ownership, generation-scoped dispatch, ordered retirement and quarantine | Host enforcement plane |
+Install into the environment that already supplies your V1 connector:
 
-**Contract rule:** mailbox records are metadata, never enforcement. vGSP
-independently walks/decodes GMMU tables and verifies ownership against observed
-`guest_pdb_pa` roots and physical page sets.
-
-## 2. Dual-Gate Activation
-
-| Gate | Mechanism | Default |
-|---|---|---|
-| Host compile-time | `make -C open-iov/kernel VGSP_EXP_KV_ISOLATION=1` (`CONFIG_VFIO_VGSP_EXP_KV_ISOLATION`) | `0` |
-| Host runtime | `insmod vgsp.ko vgsp_exp_kv_isolation=1` | `false` |
-| vllm-fort | `vgsp_bridge.vgsp_enabled()` verifies both gates + ABI version | off unless explicitly enabled |
-
-vllm-fort may run in `unprotected-control` mode for comparison/benchmark only;
-all isolation claims require `vgsp_exp_kv_isolation=1` and a verified vGSP
-enforcement snapshot.
-
-## 3. ABI v1 Wire Layout
-
-All fields little-endian, 8-byte aligned, zero implicit padding. Both repos
-assert structure sizes at compile time.
-
-### 3.1 Constants
-
-| Name | Value | Meaning |
-|---|---|---|
-| `VGSP_KV_ABI_VERSION` | `1` | Version |
-| `VGSP_KV_MAILBOX_HDR_MAGIC` | `0x4f495648` (`'OIVH'`) | Header magic |
-| `VGSP_KV_MAILBOX_REC_MAGIC` | `0x4f495631` (`'OIV1'`) | Record magic |
-| CRC32 | reflected IEEE 802.3 (`0xedb88320`), field zeroed during computation | Integrity |
-| `VGSP_KV_ACCESS_READ` | `0x1` | Read access |
-| `VGSP_KV_ACCESS_WRITE` | `0x2` | Write access |
-| `VGSP_KV_FLAG_KV_BLOCK` | `0x8` | KV block pool range |
-| `VGSP_KV_FLAG_BLOCK_TABLE` | `0x10` | Block table range |
-| `VGSP_KV_FLAG_SCRUBBED` | `0x20` | Scrub completion acknowledgement |
-| `VGSP_KV_FLAG_BARRIER_OK` | `0x40` | Multi-rank barrier completion |
-| `VGSP_KV_FLAG_INVAL_OK` | `0x80` | GPU TLB + BAR1 alias invalidation completion |
-
-### 3.2 Record Types
-
-| Constant | Value | Direction | Semantics |
-|---|---|---|---|
-| `VGSP_KV_REC_BIND` | `1` | vllm-fort → vGSP | Bind `(tenant_id, worker_id, generation)` to `(h_client, h_vaspace, pdb_pa)` |
-| `VGSP_KV_REC_TAG_RANGE` | `2` | vllm-fort → vGSP | Declare owner-exclusive GPU VA pool range (`gpu_va`, `size`, `access`, `flags`, `tag_cookie`) |
-| `VGSP_KV_REC_UNTAG_RANGE` | `3` | vllm-fort → vGSP | Remove range tag |
-| `VGSP_KV_REC_SHARE` | `4` | reserved | Refused in v1 (`VGSP_KV_ERR_SHARE_DISABLED`) until M7 proves hardware RO enforcement; vllm-fort uses private copies for prefixes |
-| `VGSP_KV_REC_RETIRE` | `5` | vllm-fort → vGSP | Request retirement transition |
-| `VGSP_KV_REC_QUARANTINE` | `6` | vllm-fort → vGSP | Quarantine binding + owned pages on incomplete barrier/scrub |
-
-### 3.3 Mailbox Header — `struct vgsp_kv_mailbox_header` (64 bytes)
-
-| Offset | Type | Field | Contract |
-|---|---|---|---|
-| `0x00` | `u32` | `magic` | `0x4f495648` |
-| `0x04` | `u32` | `abi_version` | `1` |
-| `0x08` | `u32` | `ring_capacity` | Number of 80-byte slots (`>= 1`) |
-| `0x0c` | `u32` | `record_size` | `80` |
-| `0x10` | `u64` | `producer_seq` | Latest written record sequence |
-| `0x18` | `u64` | `consumer_seq` | Latest vGSP-verified sequence |
-| `0x20` | `u64` | `tenant_id` | Non-zero VM-scoped tenant ID |
-| `0x28` | `u64` | `worker_id` | Worker/agent ID |
-| `0x30` | `u64` | `generation` | Non-zero monotonic ownership generation |
-| `0x38` | `u32` | `flags` | Reserved (`0` in v1) |
-| `0x3c` | `u32` | `crc32` | IEEE 802.3 CRC32 with `crc32 = 0` |
-
-### 3.4 Mailbox Record — `struct vgsp_kv_mailbox_record` (80 bytes)
-
-| Offset | Type | Field | Contract |
-|---|---|---|---|
-| `0x00` | `u32` | `magic` | `0x4f495631` |
-| `0x04` | `u32` | `record_type` | `1..6` |
-| `0x08` | `u64` | `seq` | Strictly increasing (`> last_seq`, `!= 0`) |
-| `0x10` | `u64` | `tenant_id` | Non-zero |
-| `0x18` | `u64` | `worker_id` | Worker ID |
-| `0x20` | `u64` | `generation` | Non-zero |
-| `0x28` | `u64` | `gpu_va` | Page-aligned GPU VA (VMM-granularity aligned for KV pools) |
-| `0x30` | `u64` | `size` | Page-aligned length (`> 0` for `TAG_RANGE`) |
-| `0x38` | `u32` | `access` | `READ | WRITE` bitmask (non-zero for `TAG_RANGE`) |
-| `0x3c` | `u32` | `flags` | `VGSP_KV_FLAG_*` |
-| `0x40` | `u64` | `tag_cookie` | Opaque allocator cookie |
-| `0x48` | `u32` | `abi_version` | `1` |
-| `0x4c` | `u32` | `crc32` | IEEE 802.3 CRC32 with `crc32 = 0` |
-
-### 3.5 Error Codes
-
-| Name | Value | Meaning |
-|---|---|---|
-| `VGSP_KV_OK` | `0` | Allowed |
-| `VGSP_KV_ERR_INVAL` | `-22` | Malformed record/range |
-| `VGSP_KV_ERR_UNDECLARED` | `-13` | Undeclared owner/channel |
-| `VGSP_KV_ERR_STALE_GEN` | `-116` | Stale generation / non-active state |
-| `VGSP_KV_ERR_ROOT_COLLISION` | `-17` | Two tenants share one PDB root |
-| `VGSP_KV_ERR_CROSS_TENANT_PA` | `-1` | PTE references foreign physical page |
-| `VGSP_KV_ERR_QUARANTINED` | `-16` | Page/pool quarantined |
-| `VGSP_KV_ERR_SHARE_DISABLED` | `-95` | Sharing refused until M7 |
-| `VGSP_KV_ERR_BAD_CRC` | `-74` | CRC32 mismatch |
-| `VGSP_KV_ERR_BAD_SEQ` | `-71` | Non-monotonic sequence |
-
-### 3.6 GMMU PTE Formats
-
-| Format | GPUs | Bit layout contract |
-|---|---|---|
-| `VGSP_KV_GMMU_FMT_VER2 (2)` | Turing / Ampere / Ada | valid `[0]`, aperture `[2:1]`, VOL `[3]`, encrypted `[4]`, privilege `[5]`, **read_only `[6]`**, atomic_disable `[7]`, PA in `[35:8]<<4` (vidmem) / `[39:8]<<4` (sysmem), kind `[63:56]` |
-| `VGSP_KV_GMMU_FMT_VER3 (3)` | Blackwell / GB10 / GB202 | valid `[0]`, aperture `[2:1]`, **PCF `[7:3]`**, kind `[11:8]`, PA/IOVA `[51:12]` |
-
-**Trap:** Turing VER2 bit 6 is `read_only`; GB10 VER3 bit 6 is part of PCF
-`[7:3]`. Never use a portable bit-6 access policy. `ro_enforced_proven` stays
-`0` until M7 proves hardware RO enforcement.
-
-## 4. vllm-fort Behavior Required by the Contract
-
-### 4.1 Tenant-Local VMM Allocator
-- Query `cuMemGetAllocationGranularity(CU_MEM_ALLOC_GRANULARITY_MINIMUM)`.
-- Never split a hardware VMM page across tenants: each tenant maps its own
-  `cuMemCreate` handle(s) at a deterministic tenant VA base; KV blocks are
-  packed inside owner-exclusive pages; report block bytes per layer/rank,
-  mapping granularity, alignment, padding, and total bytes.
-- Cross-tenant prefix caching, IPC aliases, remote cache, migration, and offload
-  are disabled. Prefix reuse uses private per-tenant copies until M7.
-
-### 4.2 Ownership and Dispatch
-- Router binds `(tenant_id, worker_id, generation)` to one engine, address-space
-  root, and compute/copy channels per rank.
-- Channels, block tables, pools, staging, graph captures and completions are
-  scoped by `(mdev, client, tenant, generation)`.
-- Missing/ambiguous binding, wrong generation, or non-active/ quarantined state
-  blocks dispatch. Batches stay within one protection domain.
-
-### 4.3 Ordered Retirement and Quarantine
-```
-ACTIVE -> STOP_ADMISSION -> DRAINING (all ranks ack)
-       -> UNMAP_AND_INVAL (GPU TLB + BAR1 alias invalidation)
-       -> SCRUB (zero/poison verified)
-       -> FINALIZE (release pages, increment retirements_completed)
-```
-If any rank ack, invalidation, or scrub ack is missing at `FINALIZE`, the
-binding and all owned pages become `QUARANTINED` and cannot be reused by any
-tenant until mdev teardown. Sibling tenants on disjoint roots/pages continue
-unaffected. Reassignment uses a new generation after scrub.
-
-## 5. Host Observability Consumed by vllm-fort
-
-`vgsp.ko` exposes read-only `key=value` at `/sys/kernel/debug/vgsp/kv-isolation`:
-
-```
-abi_version=1
-enabled=1
-active_bindings=... distinct_pdb_roots=... active_ranges=...
-owned_pages=... quarantined_pages=...
-retirements_started=... retirements_completed=... scrubs_completed=...
-mailbox_records_ok=... mailbox_crc_errors=... mailbox_seq_errors=...
-root_collision_rejects=... cross_tenant_pa_rejects=... quarantine_rejects=...
-undeclared_rejects=... stale_gen_rejects=... share_rejects=...
-barrier_incomplete_quarantines=... dispatch_checks_ok=... pte_checks_ok=...
+```sh
+python -m pip install --no-deps .
 ```
 
-vllm-fort's `vgsp_bridge` parses this snapshot and requires:
-- `abi_version == 1`, `enabled == 1`
-- post-teardown: `active_bindings == 0`, `active_ranges == 0`,
-  `owned_pages == 0`, `quarantined_pages == 0`, `distinct_pdb_roots == 0`
-- expected rejection counters incremented for every negative test.
+For an in-process connector, add the mixin first in the inheritance list.
+This is the entire [OffloadingConnector sample](../python/vllm_fort/connector.py):
 
-## 6. Compatibility Evidence
+```python
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import OffloadingConnector
+from vllm_fort.v1 import OpenKVCacheMixin
 
-- `tests/test_abi_contract.c` and `tests/test_abi_parity.py` compare sizes,
-  offsets, constants, and CRC32 vectors against
-  `open-iov/kernel/include/vgsp_kv_isolation_abi.h`.
-- `make test-isolation` drives live hardware MMU fault, recycled block ID,
-  scrub/reuse, fail-closed and quarantine scenarios.
-- `make test-speed` runs ≥ 3 paired isolated-vs-shared benchmarks and compares
-  against the recorded budget in `tests/speed_budget.json`.
+class FortOffloadingConnector(OpenKVCacheMixin, OffloadingConnector):
+    pass
+```
+
+Use your own module and class name in `kv_connector_module_path` and
+`kv_connector`. The mixin consumes `open_kv_cache` from a copy of the
+connector options and delegates the remaining options. Scheduler and
+attention callbacks, including hybrid-group completion, remain inherited.
+The package installs no service, engine plugin entry point, custom worker,
+native Python extension, allocator or vLLM dependency. A provider may also
+implement the wire profile without installing this package.
+
+Two samples ship in the same module. `FortOffloadingConnector` keeps stock
+CPU offloading. `FortDirectConnector` has no data plane at all: every transfer
+hook is a no-op, so it adds the GPU profile with no CPU offload memory. Use it
+when isolation is the only goal, and omit `cpu_bytes_to_use`.
+
+For the offloading sample, pass the following JSON to stock `vllm serve` with
+`--kv-transfer-config`. Keep the same model, serving flags and fixed
+`--kv-cache-memory-bytes` as the control. `cpu_bytes_to_use` is the ordinary
+offload budget, **not** required by the GPU API. Choose a private CPU tier
+appropriate to the deployment. The example IDs illustrate a trusted service's
+resolved session; issue fresh values, never copy them across users.
+
+```json
+{
+  "kv_connector": "FortOffloadingConnector",
+  "kv_connector_module_path": "vllm_fort.connector",
+  "kv_role": "kv_both",
+  "kv_connector_extra_config": {
+    "cpu_bytes_to_use": 536870912,
+    "open_kv_cache": {
+      "tenant_id": 11, "agent_session_id": 22, "logical_namespace": 33,
+      "epoch": 44, "generation": 55, "policy": "required"
+    }
+  }
+}
+```
+
+This profile assumes **one authenticated domain per engine process and GPU
+address space on every rank**. Continuous batching within that domain is
+fine. Two tenants already running in one CUDA context need independent
+contexts before adoption: a connector callback or VM exit cannot distinguish
+the requests behind one shared page table. A TP=2 replica is one domain.
+The trusted service routes requests and keeps each prefix index, CPU spill
+area and storage namespace private. An HTTP field cannot establish ownership.
+
+Use fixed CUDA storage, no MPS, sleep/remap or elastic cache resizing, one
+TP group, and a trusted provider that drains its transfers in `shutdown()`.
+The connector validates all declared layers, storage offsets and strided
+extents. Hybrid views of the same allocation count once; distinct backing
+ranges must be disjoint. The V1 adapter requests the union of whole 4 KiB
+pages covering the buffers. For example, 90294 × 46080 bytes occupies
+1015808 pages, including 2048 bytes of tail slack at an aligned base. It
+does not access padding. vGSP must refuse any foreign alias of an edge page.
+v1 supports up to 26 extents and 16 GiB per rank.
+Connectors with additional GPU aliases (IPC, peer access, RDMA registration)
+need corresponding revocation evidence before using this profile.
+
+## 2. Session semantics and the extension
+
+| Reused Open KV Cache concept | GPU profile decision |
+| --- | --- |
+| Effective tenant, agent session, logical namespace | All three are required, positive 64-bit handles; an application with string IDs must use a trusted, collision-free handle assignment. |
+| Epoch | Fences namespace changes. A separate monotonic `generation` fences worker/allocation reuse. Neither is a hash of a prompt. |
+| Metadata extensibility | Other TLVs stay opaque and ordered. The low-level API accepts `metadata=bytes`; the V1 option is `metadata_hex`. No tenant secrets or KV bytes belong in metadata. |
+| Lifetime | The connector finishes outstanding stores and transfers before reporting a drain. A GPU stop receipt never completes a storage ticket or proves page reclamation. |
+| **Proposed extension** | `GPU_DOMAIN` (`0xf601` experimental), a local command envelope, GPU spans, rank agreement, lease, scoped receipts, audit, stop and quarantine. These identifiers are not standard assignments. |
+
+This is a **partial profile**, not a storage backend or a certification of
+Open KV Cache Core, Prefetch, Metadata, Streaming or Full. Block identity,
+data-plane calls, storage metrics and tickets remain with the data connector.
+The TLV is sent at registration, not added to every token, block or remote
+storage operation. Unrecognized metadata cannot grant a GPU permission.
+
+## 3. Direct SDK path
+
+For an independent Python client, supply sorted `(gpu_va, byte_length)`
+pairs from actual live allocations. A minimal single-rank lifecycle is:
+
+```python
+from vllm_fort import Session, bind
+
+def register(session: Session, spans, start_transfers):
+    binding = bind(session, spans)  # after allocation and device synchronization
+    try:
+        start_transfers()
+    except BaseException:
+        binding.abort()
+        raise
+    return binding
+```
+
+Keep the binding in the same worker. Use `binding.audit()` at a quiescent
+checkpoint. At shutdown stop admission, drain transfers, synchronize the
+GPU, then call `binding.stop()`. On failure call `binding.abort()` and stop
+serving. Do not reuse the engine under a different session. `binding.admitted`
+describes the last accepted registration, not continuous remote attestation.
+For TP, pass `rank`, `ranks` and `agree(phase)` returning all distinct rank
+indices after comparing session and phase. The mixin uses the existing CPU
+group at startup and shutdown, never a new process or per-token collective.
+
+The [Rust crate](../rust/src/lib.rs) exposes `Session`, `Device::host()`,
+`Device::guest(bdf)`, `Device::bind`, `Binding::audit` and consuming `stop`.
+Rank callbacks must verify the phase and return the bit mask of distinct
+acknowledging ranks (`Ok(1)` for a single rank), or return an error.
+Dropping an active Rust lease requests quarantine. Both SDKs use the same
+wire vector as vGSP.
+
+**Transport.** On a host running a vGSP-mediated GPU, the SDK verifies
+`/dev/vgsp-kv`, submits the 512-byte `_IOW` command `0x4200b756` and reads
+one 48-byte receipt on that same file description. In a dedicated VM the
+SDK uses the same command number and bytes via a vGSP-only PCI capability.
+The config write to its doorbell is the intended VM exit. A Linux guest
+`ioctl(2)` alone would terminate at the guest driver. This implementation
+uses guest `pwrite(2)`, **not a literal guest ioctl syscall**. No guest driver,
+hypervisor or GPU driver patch is installed. The config exit has been observed
+on a GB10 pair with a stock guest driver. Confirm it on any other platform
+with a correlated host counter, since a platform may mask the capability.
+Access to PCI configuration is privileged; a
+normal restricted container may not have it. Do not give arbitrary devices or
+untrusted clients config access. Automatic discovery requires one unambiguous
+route; use the optional `pci` BDF only for an explicit virtual device.
+
+The current wire definition is
+[`kernel/include/vgsp_open_kv.h`](https://github.com/arthurrasmusson/open-iov/blob/feat/open-kv-cache-interop/kernel/include/vgsp_open_kv.h) on
+Open-IOV's [`feat/open-kv-cache-interop`](https://github.com/arthurrasmusson/open-iov/tree/feat/open-kv-cache-interop) development branch, documented
+there in
+[`docs/03-architecture/17-vllm-fort-interface-contract.md`](https://github.com/arthurrasmusson/open-iov/blob/feat/open-kv-cache-interop/docs/03-architecture/17-vllm-fort-interface-contract.md).
+There is no runtime dependency on its source tree. The provider is experimental and
+default off: build `vgsp.ko` with `VGSP_EXP_KV_ISOLATION=1` and load it with
+`vgsp_exp_kv_isolation=1`. The command number, record layout and PCI
+capability are provisional while vGSP's hypervisor and upstream Linux
+interfaces are under development.
+
+**Failure policy.** `required` is the default. `optional` allows the Python
+connector to continue only when discovery establishes absence **before any
+command**. It logs `UNPROTECTED` and `binding.admitted` is false. A loaded
+but incompatible or disabled provider, inaccessible device, invalid identity,
+refused command, lost lease, inconsistent rank group or partial receipt is a
+hard error. Do not use `optional` in a protected measurement.
+
+## 4. Inferra and placement
+
+For an installed compatible Inferra V1 connector, use `FortInferraConnector`
+in `vllm_fort.inferra` directly, `kv_role=kv_both`, top-level
+`kv_load_failure_policy=recompute` and a domain-private `lcf_ipc_path` in
+place of the sample CPU budget. The adapter supplies a scoped storage tenant
+and namespace and rejects contradictory overrides. Recompute is for storage
+misses only. The existing storage transport never proxies GPU control. Check
+the installed connector's pending-transfer drain and session mapping before
+serving. Live Inferra interoperability is outstanding.
+
+Host and VM are placements of the same domain, not different user APIs. To
+move a domain, drain it, obtain independent provider confirmation of final
+revocation and scrub, then open a new generation and recompute privately.
+The provider revokes, scrubs and retires a cleanly stopped binding and
+quarantines any other exit. That path has no accepted live result yet, so
+live migration, automatic reuse and shared immutable prefixes are **not
+enabled**.
+
+Adjacent `PRIVATE-OPEN-KV.md` is part of the private analysis when available.

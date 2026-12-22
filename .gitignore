@@ -5,3 +5,8 @@ __pycache__/
 *.o
 *.so
 .pytest_cache/
+.venv/
+*.egg-info/
+dist/
+rust/target/
+**/PRIVATE-*.md
